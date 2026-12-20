@@ -1,0 +1,285 @@
+import { getIndustryData } from "@/lib/data";
+import { SUPPLY_DATA } from "@/lib/data-supply";
+import { RISK_DATA, CHOKEPOINTS } from "@/lib/data-risk";
+import { getMarketIntelData, getAlertsData, SOURCES } from "@/lib/data-analytics";
+import { getMockExtra } from "@/lib/data-mock";
+import type {
+  Industry,
+  Company,
+  CompanyMeta,
+  FinancialTTMPoint,
+  FinancialSeriesPoint,
+  PatentRow,
+  Facility,
+  NewsItem,
+  Deal,
+  Supplier,
+  ResearchRow,
+  RadarAxis,
+  SankeyData,
+  Kpi,
+  SupplierEdge,
+  RawMaterial,
+  TradeShipment,
+  GraphData,
+  GraphNode,
+  GraphLink,
+  Policy,
+  EsgProfile,
+  GeoRisk,
+  Chokepoint,
+  MarketIntel,
+  SourceInfo,
+  AlertItem,
+  SupplierProfile,
+  FilingRelationship,
+  RegNotice,
+  UsTradeCountry,
+  Scores,
+  Risk,
+  Holdings,
+  Filing,
+  FinancialHistory,
+  FinancialHealth,
+  CyberPosture,
+} from "@/lib/types";
+
+// ---------------------------------------------------------------------------
+// Provider seam. Components import getters from HERE, never from data.ts.
+// Today these read the in-memory mock. In the real-data phase, swap the bodies
+// to `fetch('/api/…')` against the cached Postgres/Redis layer — no component
+// changes required.
+// ---------------------------------------------------------------------------
+
+// KPI card values: counts of what the app actually tracks (same semantics as
+// etl/sources/derive.py). Labels stay English because the ETL matches on them.
+const KPI_COUNT_KEY: Record<string, string> = {
+  "Companies Tracked": "companies",
+  "Suppliers & Vendors Monitored": "suppliers",
+  "Facilities Worldwide": "facilities",
+  "Raw Materials Tracked": "materials",
+  "Countries Monitored": "countries",
+  "Policy & Regulatory Updates": "policies",
+  "News Impacting Markets": "news",
+};
+const KPI_SUB_FIXTURE: Record<string, string> = {
+  "Companies Tracked": "in this industry",
+  "Suppliers & Vendors Monitored": "named in the supplier graph",
+  "Facilities Worldwide": "mapped sites of tracked companies",
+  "Raw Materials Tracked": "with trade data",
+  "Countries Monitored": "with a mapped site or geopolitical profile",
+  "Policy & Regulatory Updates": "Federal Register + curated rules",
+  "News Impacting Markets": "headlines in the industry feed",
+};
+export function getKpis(industry: Industry): Kpi[] {
+  const d = getIndustryData(industry);
+  const extra = getMockExtra(industry);
+  const edges = d.supplierEdges ?? SUPPLY_DATA[industry].supplierEdges;
+  const materials = d.materials ?? SUPPLY_DATA[industry].materials;
+  const supplierNames = new Set([
+    ...edges.map((e) => e.supplier),
+    ...extra.supplierProfiles.map((p) => p.name),
+    ...extra.suppliers.map((s) => s.name),
+  ]);
+  const countries = new Set([
+    ...d.facilities.map((f) => f.country),
+    ...RISK_DATA[industry].geo.map((g) => g.country),
+  ]);
+  const counts: Record<string, number> = {
+    companies: d.companies.length,
+    suppliers: supplierNames.size,
+    facilities: d.facilities.length,
+    materials: materials.length,
+    countries: countries.size,
+    policies: RISK_DATA[industry].policies.length,
+    news: d.news.length,
+  };
+  return d.kpis.map((k) => {
+    const n = counts[KPI_COUNT_KEY[k.label] ?? ""] ?? 0;
+    return { ...k, value: n ? n.toLocaleString() : "—", sub: KPI_SUB_FIXTURE[k.label] };
+  });
+}
+export function getCompanies(industry: Industry): Company[] {
+  return getIndustryData(industry).companies;
+}
+export function getCompany(industry: Industry, id: string): Company | undefined {
+  return getIndustryData(industry).companies.find((c) => c.id === id);
+}
+export function getFacilities(industry: Industry): Facility[] {
+  return getIndustryData(industry).facilities;
+}
+export function getNews(industry: Industry): NewsItem[] {
+  return getIndustryData(industry).news;
+}
+export function getDeals(industry: Industry): Deal[] {
+  const seeded = getIndustryData(industry).deals;
+  return seeded.length ? seeded : getMockExtra(industry).deals;
+}
+export function getSuppliers(industry: Industry): Supplier[] {
+  const seeded = getIndustryData(industry).suppliers;
+  return seeded.length ? seeded : getMockExtra(industry).suppliers;
+}
+export function getResearch(industry: Industry): ResearchRow[] {
+  const seeded = getIndustryData(industry).research;
+  return seeded.length ? seeded : getMockExtra(industry).research;
+}
+// Dashboard axis labels (fuller wording than the compact compare-chart labels),
+// same order/semantics as data-risk.ts AXES.
+const DASHBOARD_RADAR_LABELS = [
+  "Geopolitical Risk", "Supplier Concentration", "Financial Stability", "Operational Risk",
+  "Regulatory Risk", "ESG & Environmental Risk", "Raw Material Risk", "Logistics Risk",
+];
+export function getRadar(industry: Industry): RadarAxis[] {
+  // Single source of truth: the dashboard composite IS the Risk page's "Sector
+  // Composite" line, just relabeled — so the two radars can never disagree.
+  const composite = getCompareRadar(industry).find((s) => s.entity === "Sector Composite");
+  const axes = composite?.axes ?? [];
+  return DASHBOARD_RADAR_LABELS.map((axis, i) => ({ axis, value: axes[i]?.value ?? 0 }));
+}
+export function getSankey(industry: Industry): SankeyData {
+  return getIndustryData(industry).sankey;
+}
+export function getFinancialsSnapshot(industry: Industry): FinancialSeriesPoint[] {
+  return getIndustryData(industry).financials;
+}
+
+export function getCompanyMeta(industry: Industry, id: string): CompanyMeta {
+  // Facts only (#82): mock profiles enrich the seed data before a real ETL run.
+  return getCompanyMetaMap(industry)[id] ?? {};
+}
+
+// Raw explicit companyMeta map (seed + mock profiles) — used by the ETL dump.
+export function getCompanyMetaMap(industry: Industry): Record<string, CompanyMeta> {
+  const merged: Record<string, CompanyMeta> = { ...getMockExtra(industry).companyMetaExtra, ...(getIndustryData(industry).companyMeta ?? {}) };
+  const out: Record<string, CompanyMeta> = {};
+  for (const [id, m] of Object.entries(merged)) {
+    out[id] = { source: "Wikidata + Yahoo Finance（演示数据）", retrieved: "2026-12-20", ...m };
+  }
+  return out;
+}
+
+// Reported quarters come from the ETL only (#84); fixtures never synthesise a series.
+export function getFinancialsTTM(industry: Industry, companyId: string): FinancialTTMPoint[] {
+  return getMockExtra(industry).financialsTTM[companyId] ?? [];
+}
+
+// --- Supply Chain ---
+export function getSupplierEdges(industry: Industry): SupplierEdge[] {
+  return getIndustryData(industry).supplierEdges ?? SUPPLY_DATA[industry].supplierEdges;
+}
+export function getMaterials(industry: Industry): RawMaterial[] {
+  return getIndustryData(industry).materials ?? SUPPLY_DATA[industry].materials;
+}
+export function getShipments(industry: Industry): TradeShipment[] {
+  return getIndustryData(industry).shipments ?? SUPPLY_DATA[industry].shipments;
+}
+
+
+// Derive the force-graph from supplier edges: nodes are buyers/suppliers,
+// grouped "company" when the name matches a tracked company, else "supplier".
+export function getSupplyGraph(industry: Industry): GraphData {
+  const edges = getSupplierEdges(industry);
+  const companyNames = new Set(getCompanies(industry).map((c) => c.name.toLowerCase()));
+  const nodeMap = new Map<string, GraphNode>();
+  const ensure = (name: string) => {
+    if (!nodeMap.has(name)) {
+      nodeMap.set(name, {
+        id: name,
+        name,
+        group: companyNames.has(name.toLowerCase()) ? "company" : "supplier",
+        val: 1,
+      });
+    }
+    return nodeMap.get(name)!;
+  };
+  const links: GraphLink[] = edges.map((e) => {
+    const v = 1;
+    ensure(e.buyer).val += v;
+    ensure(e.supplier).val += v;
+    return { source: e.supplier, target: e.buyer, value: v }; // vendor → client
+  });
+  return { nodes: [...nodeMap.values()], links };
+}
+
+// --- Risk & Compliance ---
+export function getPolicies(industry: Industry): Policy[] {
+  return RISK_DATA[industry].policies;
+}
+export function getEsgProfiles(industry: Industry): EsgProfile[] {
+  const seeded = RISK_DATA[industry].esg;
+  return seeded.length ? seeded : getMockExtra(industry).esg;
+}
+export function getGeoRisks(industry: Industry): GeoRisk[] {
+  return RISK_DATA[industry].geo;
+}
+export function getChokepoints(): Chokepoint[] {
+  return CHOKEPOINTS;
+}
+export function getCompareRadar(industry: Industry) {
+  return RISK_DATA[industry].compareRadar;
+}
+
+// --- Data & Analytics + Monitoring ---
+export function getMarketIntel(industry: Industry): MarketIntel {
+  const seeded = getMarketIntelData(industry);
+  return seedEmptyMarketIntel(seeded) ? getMockExtra(industry).marketIntel : seeded;
+}
+function seedEmptyMarketIntel(m: MarketIntel): boolean {
+  return m.inventoryRatio.length === 0 && m.leadTimes.length === 0 && m.utilization.length === 0 && !m.marketSnapshot;
+}
+export function getDataSources(): SourceInfo[] {
+  return SOURCES;
+}
+export function getAlerts(industry: Industry): AlertItem[] {
+  return getAlertsData(industry);
+}
+
+export function getPatents(industry: Industry): PatentRow[] {
+  const explicit = getIndustryData(industry).patents;
+  if (explicit) return explicit;
+  return getMockExtra(industry).patents;
+}
+
+// --- Mock enrichment datasets (see data-mock.ts) ---
+export function getSupplierProfiles(industry: Industry): SupplierProfile[] {
+  return getMockExtra(industry).supplierProfiles;
+}
+export function getFilingRelationships(industry: Industry): FilingRelationship[] {
+  return getMockExtra(industry).filingRelationships;
+}
+export function getRegNotices(industry: Industry): RegNotice[] {
+  return getMockExtra(industry).regNotices;
+}
+export function getUsTrade(industry: Industry): UsTradeCountry[] {
+  return getMockExtra(industry).usTrade;
+}
+export function getMaterialLanes(industry: Industry): TradeShipment[] {
+  return getMockExtra(industry).materialLanes;
+}
+export function getScoresMap(industry: Industry): Record<string, Scores> {
+  return getMockExtra(industry).scores;
+}
+export function getRisksMap(industry: Industry): Record<string, Risk[]> {
+  return getMockExtra(industry).risks;
+}
+export function getHoldingsMap(industry: Industry): Record<string, Holdings> {
+  return getMockExtra(industry).holdings;
+}
+export function getFilingsMap(industry: Industry): Record<string, Filing[]> {
+  return getMockExtra(industry).filings;
+}
+export function getFinancialHistoryMap(industry: Industry): Record<string, FinancialHistory> {
+  return getMockExtra(industry).financialHistory;
+}
+export function getFinancialsTTMMap(industry: Industry): Record<string, FinancialTTMPoint[]> {
+  return getMockExtra(industry).financialsTTM;
+}
+export function getFinancialHealthMap(industry: Industry): Record<string, FinancialHealth> {
+  return getMockExtra(industry).financialHealth;
+}
+export function getCompanySummaryMap(industry: Industry): Record<string, string> {
+  return getMockExtra(industry).companySummary;
+}
+export function getCyberPostureMap(industry: Industry): Record<string, CyberPosture> {
+  return getMockExtra(industry).cyberPosture;
+}

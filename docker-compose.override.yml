@@ -1,0 +1,9 @@
+# Local port remap: host ports 5433/6380 were already taken by other containers,
+# so publish Horus's Postgres/Redis on 15433/16380 instead. Keep .env in sync.
+services:
+  postgres:
+    ports: !override
+      - "127.0.0.1:15433:5432"
+  redis:
+    ports: !override
+      - "127.0.0.1:16380:6379"
